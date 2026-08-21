@@ -1,0 +1,249 @@
+"""
+DUO tests — the Claude x Codex pair orchestrator, with fake agents.
+
+No real CLI calls, no quota burned: every test drives duo/cli.py's actual
+scheduling, mailbox, requeue, commit and reassignment machinery with scripted
+FakeAgents inside throwaway git repos.
+
+The load-bearing ones: disjoint scopes run in parallel, overlapping scopes
+serialize; a blocked agent is re-run only after its partner's mail lands; a
+dead CLI's work is reassigned, never silently dropped; agents never commit —
+the orchestrator does, on a duo/ branch, and puts you back where you were.
+
+Run:  python tests/test_duo.py
+"""
+from __future__ import annotations
+
+import io
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                              errors="replace")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from duo.cli import (CliAgent, DuoError, DuoJob, RunOutcome, Subtask,
+                     fallback_plan, parse_plan, parse_status, scopes_overlap)
+
+
+# ── helpers ─────────────────────────────────────────────────────────────
+
+def _mkrepo(d: str) -> Path:
+    repo = Path(d) / "repo"
+    repo.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "duo@test"],
+                 ["config", "user.name", "duo-test"]):
+        subprocess.run(["git", *args], cwd=repo, capture_output=True)
+    (repo / "README.md").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=repo,
+                   capture_output=True)
+    return repo
+
+
+class FakeAgent(CliAgent):
+    """Scripted agent: pops the next behavior each run, records every call."""
+
+    def __init__(self, name: str, script=None):
+        super().__init__(binary="fake")
+        self.name = name
+        self.script = list(script or [])
+        self.calls: list[dict] = []
+
+    def available(self) -> bool:
+        return True
+
+    def run(self, prompt: str, repo: Path, state: Path,
+            timeout: int) -> RunOutcome:
+        self.calls.append({"prompt": prompt, "round": len(self.calls) + 1})
+        beh = self.script.pop(0) if self.script else "done"
+        if callable(beh):
+            return beh(prompt, repo, state)
+        if beh == "done":
+            (repo / f"{self.name.lower()}_{len(self.calls)}.txt").write_text(
+                "work\n", encoding="utf-8")
+            return RunOutcome(ok=True, marker="done", note="did the thing",
+                              final_message="DUO_STATUS: done")
+        if beh == "blocked":
+            return RunOutcome(ok=True, marker="blocked", note="need input",
+                              final_message="DUO_STATUS: blocked")
+        if beh == "dead":
+            return RunOutcome(ok=False, auth_dead=True,
+                              final_message="Not logged in - /login")
+        return RunOutcome(ok=False, marker="failed", note="boom",
+                          final_message="DUO_STATUS: failed")
+
+
+def _job(repo: Path, plan: list[Subtask], agents: dict, **kw) -> DuoJob:
+    kw.setdefault("rounds", 4)
+    return DuoJob("test mission", repo, agents=agents, plan=plan,
+                  quiet=True, **kw)
+
+
+# ── unit: parsing & scopes ──────────────────────────────────────────────
+
+def test_parse_status() -> None:
+    assert parse_status("blah\nDUO_STATUS: done\nDUO_NOTE: all good") == \
+        ("done", "all good")
+    assert parse_status("DUO_STATUS: BLOCKED")[0] == "blocked"
+    assert parse_status("no markers here") == ("", "")
+
+
+def test_parse_plan_variants() -> None:
+    both = {"CLAUDE", "CODEX"}
+    plain = '[{"id":1,"title":"t","brief":"b","assignee":"CODEX","files":["a.py"],"deps":[]}]'
+    assert parse_plan(plain, both)[0].assignee == "CODEX"
+    fenced = "sure!\n```json\n" + plain + "\n```\nthere you go"
+    assert parse_plan(fenced, both)[0].files == ["a.py"]
+    fixed = parse_plan('[{"id":1,"title":"t","brief":"b","assignee":"GEMINI",'
+                       '"deps":[9]}]', both)[0]
+    assert fixed.assignee in both and fixed.deps == []
+    try:
+        parse_plan("I could not decide on a plan, sorry.", both)
+        assert False, "garbage must raise"
+    except DuoError:
+        pass
+
+
+def test_scopes_overlap() -> None:
+    assert not scopes_overlap(["web/a.py"], ["core/b.py"])
+    assert scopes_overlap(["web"], ["web/deep/x.py"])       # dir vs child
+    assert scopes_overlap(["WEB\\a.py"], ["web/a.py"])      # windows-vs-posix
+    assert scopes_overlap([], ["a.py"])                     # empty == whole repo
+
+
+def test_fallback_plan() -> None:
+    duo = fallback_plan("do it", {"CLAUDE", "CODEX"})
+    assert [t.assignee for t in duo] == ["CODEX", "CLAUDE"] and duo[1].deps == [1]
+    solo = fallback_plan("do it", {"CODEX"})
+    assert len(solo) == 1 and solo[0].assignee == "CODEX"
+
+
+# ── integration: the round loop on real throwaway repos ─────────────────
+
+def test_dirty_repo_guard() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        (repo / "uncommitted.txt").write_text("x", encoding="utf-8")
+        job = _job(repo, [Subtask(1, "t", "b", "CODEX")],
+                   {"CODEX": FakeAgent("CODEX")})
+        try:
+            job.prepare()
+            assert False, "dirty repo must refuse"
+        except DuoError as exc:
+            assert "uncommitted" in str(exc)
+
+
+def test_parallel_when_disjoint_serial_when_overlapping() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cl, cx = FakeAgent("CLAUDE", ["done"]), FakeAgent("CODEX", ["done"])
+        plan = [Subtask(1, "a", "b", "CODEX", files=["x/one.py"]),
+                Subtask(2, "c", "d", "CLAUDE", files=["y/two.py"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert len(cl.calls) == 1 and len(cx.calls) == 1   # same round, together
+
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cl, cx = FakeAgent("CLAUDE", ["done"]), FakeAgent("CODEX", ["done"])
+        plan = [Subtask(1, "a", "b", "CODEX", files=["x/one.py"]),
+                Subtask(2, "c", "d", "CLAUDE", files=["x"])]   # clashes with 1
+        job = _job(repo, plan, {"CLAUDE": cl, "CODEX": cx})
+        assert job.run()
+        # claude's clashing task had to wait for a later round
+        assert cx.calls and cl.calls
+        assert "IN PARALLEL" not in cl.calls[0]["prompt"]
+
+
+def test_blocked_waits_for_mail_then_unblocks() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def codex_replies(prompt, repo_, state):
+            with open(state / "mail_to_claude.md", "a", encoding="utf-8") as f:
+                f.write("### from CODEX @ round 1 re [1]\nport is 8765\n")
+            return RunOutcome(ok=True, marker="done", note="answered",
+                              final_message="DUO_STATUS: done")
+
+        cl = FakeAgent("CLAUDE", ["blocked", "done"])
+        cx = FakeAgent("CODEX", [codex_replies])
+        plan = [Subtask(1, "needs info", "b", "CLAUDE", files=["a.py"]),
+                Subtask(2, "has info", "b", "CODEX", files=["b.py"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert len(cl.calls) == 2
+        assert "NEW MAIL" in cl.calls[1]["prompt"]
+        assert plan[0].status == "done"
+
+
+def test_dead_agent_reassigns_to_survivor() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cl = FakeAgent("CLAUDE", ["dead"])
+        cx = FakeAgent("CODEX", ["done", "done"])
+        plan = [Subtask(1, "cl work", "b", "CLAUDE", files=["a.py"]),
+                Subtask(2, "cx work", "b", "CODEX", files=["b.py"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert plan[0].assignee == "CODEX" and plan[0].status == "done"
+
+
+def test_retry_then_fail_and_round_cap() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cx = FakeAgent("CODEX", ["failed", "failed", "failed", "failed"])
+        plan = [Subtask(1, "doomed", "b", "CODEX", files=["a.py"])]
+        job = _job(repo, plan, {"CODEX": cx}, rounds=3)
+        assert job.run() is False
+        assert plan[0].status == "failed" and plan[0].attempts == 2
+        assert len(cx.calls) == 2          # retried once, then declared failed
+
+
+def test_orchestrator_commits_and_restores_branch() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        job = _job(repo, [Subtask(1, "t", "b", "CODEX", files=["out.txt"])],
+                   {"CODEX": FakeAgent("CODEX", ["done"])})
+        assert job.run()
+        log = subprocess.run(["git", "log", "--oneline", "--all"], cwd=repo,
+                             capture_output=True, text=True).stdout
+        assert "duo(" in log
+        head = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                              cwd=repo, capture_output=True, text=True).stdout
+        assert head.strip() in ("main", "master")      # back where we started
+        branches = subprocess.run(["git", "branch"], cwd=repo,
+                                  capture_output=True, text=True).stdout
+        assert "duo/" in branches
+
+
+def test_protocol_prompt_contents() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cx = FakeAgent("CODEX", ["done"])
+        job = _job(repo, [Subtask(1, "t", "brief text", "CODEX",
+                                  files=["a.py"])], {"CODEX": cx})
+        assert job.run()
+        p = cx.calls[0]["prompt"]
+        for needle in ("MISSION: test mission", "brief text", "DUO_STATUS:",
+                       "NEVER run git commit", "mail_to_claude.md",
+                       "blackboard.md"):
+            assert needle in p, f"prompt missing {needle!r}"
+
+
+# ── runner (mirrors the other training tests) ───────────────────────────
+
+if __name__ == "__main__":
+    fns = [(n, f) for n, f in sorted(globals().items())
+           if n.startswith("test_") and callable(f)]
+    failed = 0
+    for name, fn in fns:
+        try:
+            fn()
+            print(f"  [PASS] {name}")
+        except Exception as exc:      # noqa: BLE001 - report and continue
+            failed += 1
+            import traceback
+            print(f"  [FAIL] {name}: {exc}")
+            traceback.print_exc()
+    print(f"\n{len(fns) - failed}/{len(fns)} passed")
+    sys.exit(1 if failed else 0)
