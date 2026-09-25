@@ -55,8 +55,15 @@ STRENGTHS: dict[str, str] = {
 STATE_DIRNAME = ".duo"          # lives inside the target repo (git-excluded)
 STATUS_RE = re.compile(r"^DUO_STATUS:\s*(done|blocked|failed)\s*$", re.I | re.M)
 NOTE_RE = re.compile(r"^DUO_NOTE:\s*(.+)$", re.M)
+# An unusable CLI must be spotted on the FIRST round so its work is reassigned
+# to the surviving agent — otherwise DUO burns every round retrying a corpse.
+# Expired/failed sessions matter as much as never having logged in.
 AUTH_ERRORS = ("not logged in", "/login", "invalid api key",
-               "authentication_error", "codex login", "please log in")
+               "authentication_error", "codex login", "please log in",
+               "failed to authenticate", "oauth session expired",
+               "session expired", "token expired", "refresh token")
+# Deliberately NOT here: bare "401"/"unauthorized" — an agent writing auth
+# tests prints those, and a false positive kills a healthy agent.
 
 
 class DuoError(RuntimeError):
@@ -112,6 +119,7 @@ class RunOutcome:
     final_message: str = ""
     seconds: float = 0.0
     auth_dead: bool = False   # binary missing / not logged in — agent unusable
+    made_changes: Optional[bool] = None   # filled in by the orchestrator
 
 
 def parse_status(text: str) -> tuple[str, str]:
@@ -161,21 +169,37 @@ class ClaudeAgent(CliAgent):
     name = "CLAUDE"
 
     @classmethod
+    def real_exe(cls) -> str:
+        """The npm package ships a NATIVE launcher next to the .cmd shim.
+
+        Load-bearing: our prompts contain `|`, `<` and `>` (the DUO_STATUS /
+        DUO_NOTE contract). Routed through a .cmd shim, cmd.exe re-parses those
+        as pipes/redirects and the agent receives a mangled prompt — it sees
+        "just system context" and does nothing. Invoking the real .exe hands
+        the argument over untouched.
+        """
+        for env_key in ("APPDATA", "ProgramFiles"):
+            root = os.environ.get(env_key, "")
+            if not root:
+                continue
+            exe = (Path(root) / "npm" / "node_modules" / "@anthropic-ai"
+                   / "claude-code" / "bin" / "claude.exe")
+            if exe.exists():
+                return str(exe)
+        return ""
+
+    @classmethod
     def detect(cls) -> str:
         w = shutil.which("claude")
-        if w:
-            return w
-        cand = Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd"
-        return str(cand) if cand.exists() else ""
+        if w and not w.lower().endswith((".cmd", ".bat", ".ps1")):
+            return w                      # already a real executable
+        return cls.real_exe() or w or ""
 
     def _argv(self, args: list[str]) -> list[str]:
-        # .cmd shims re-parse quoting under cmd.exe; prefer node + cli.js direct.
         if self.binary.lower().endswith((".cmd", ".bat")):
-            node = shutil.which("node")
-            cli = (Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules"
-                   / "@anthropic-ai" / "claude-code" / "cli.js")
-            if node and cli.exists():
-                return [node, str(cli), *args]
+            real = self.real_exe()        # never let cmd.exe touch the prompt
+            if real:
+                return [real, *args]
             return ["cmd", "/c", self.binary, *args]
         return [self.binary, *args]
 
@@ -550,12 +574,38 @@ DUO_STATUS: done|blocked|failed
 DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partner}, which you have ALSO written to their inbox>"""
 
     # ── round mechanics ─────────────────────────────────────────────────
+    def _status_paths(self) -> set[str]:
+        """Worktree paths git currently sees as dirty/untracked."""
+        _, out = _git(self.repo, "status", "--porcelain")
+        paths: set[str] = set()
+        for line in out.splitlines():
+            p = line[3:].strip().strip('"')
+            if "->" in p:                       # renames: take the destination
+                p = p.split("->")[-1].strip()
+            if p:
+                paths.add(_norm(p))
+        return paths
+
+    def _touched_scope(self, t: Subtask, before: set[str],
+                       after: set[str]) -> bool:
+        """Did this agent actually change anything it was asked to?
+
+        Each round starts from a committed (clean) tree and parallel subtasks
+        are scope-disjoint, so new dirty paths attribute cleanly.
+        """
+        new = after - before
+        if not t.files:
+            return bool(new)
+        return any(scopes_overlap([p], t.files) for p in new)
+
     def _run_one(self, t: Subtask, rnd: int,
                  parallel: Optional[Subtask]) -> tuple[Subtask, RunOutcome]:
         agent = self.agents[t.assignee]
         prompt = self._prompt_for(t, rnd, parallel)
         pre_inbox = self.inbox_size(t.assignee)
+        before = self._status_paths()
         out = agent.run(prompt, self.repo, self.state, timeout=self.run_timeout)
+        out.made_changes = self._touched_scope(t, before, self._status_paths())
         t.last_inbox_size = pre_inbox
         tr = self.state / "transcripts"
         tr.mkdir(exist_ok=True)
@@ -569,7 +619,17 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
         if out.auth_dead:
             self._kill_agent(t.assignee, "CLI unusable (not logged in?)")
             return
-        marker = out.marker or ("done" if out.ok else "failed")
+        marker = out.marker
+        if not marker:
+            # No contract marker. Trust an exit-0 run ONLY if it actually
+            # changed something in its scope — a silent no-op (mangled prompt,
+            # refused permission, agent gave up) is a failure, not success.
+            marker = "done" if (out.ok and out.made_changes is not False) \
+                else "failed"
+            if marker == "failed" and out.ok:
+                self.log(t.assignee, "no-op",
+                         f"[{t.id}] finished without a marker and changed "
+                         f"nothing in scope — treating as failed")
         note = out.note or out.final_message[-200:].replace("\n", " ")
         if marker == "done":
             t.status, t.note = "done", note

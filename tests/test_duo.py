@@ -24,8 +24,9 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
                               errors="replace")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from duo.cli import (CliAgent, DuoError, DuoJob, RunOutcome, Subtask,
-                     fallback_plan, parse_plan, parse_status, scopes_overlap)
+from duo.cli import (ClaudeAgent, CliAgent, DuoError, DuoJob, RunOutcome,
+                     Subtask, fallback_plan, parse_plan, parse_status,
+                     scopes_overlap)
 
 
 # ── helpers ─────────────────────────────────────────────────────────────
@@ -214,6 +215,82 @@ def test_orchestrator_commits_and_restores_branch() -> None:
         branches = subprocess.run(["git", "branch"], cwd=repo,
                                   capture_output=True, text=True).stdout
         assert "duo/" in branches
+
+
+def test_claude_never_invoked_through_cmd_shim() -> None:
+    """Regression: our prompts contain | < > (the DUO_STATUS/DUO_NOTE
+    contract). A .cmd shim lets cmd.exe re-parse those as pipes/redirects and
+    the agent receives a mangled prompt, silently doing nothing."""
+    a = ClaudeAgent(binary=r"C:\fake\npm\claude.cmd")
+    argv = a._argv(["-p", "x"])
+    if ClaudeAgent.real_exe():           # real launcher present on this box
+        assert argv[0].lower().endswith(".exe"), argv
+        assert "cmd" not in [p.lower() for p in argv[:1]]
+    else:                                # no launcher — cmd is the last resort
+        assert argv[0] == "cmd"
+
+
+def test_expired_session_counts_as_dead_not_retryable() -> None:
+    """Regression: an EXPIRED login (not just a missing one) must mark the CLI
+    dead on round 1 so its work is reassigned — otherwise DUO burns every
+    round retrying a corpse while the survivor sits idle."""
+    from duo.cli import _looks_auth_dead
+    assert _looks_auth_dead(
+        "Failed to authenticate: OAuth session expired and could not be "
+        "refreshed")
+    assert _looks_auth_dead("Not logged in - Please run /login")
+    # must NOT fire on an agent that merely wrote code mentioning auth
+    assert not _looks_auth_dead(
+        "Added test asserting the endpoint returns 401 Unauthorized for "
+        "anonymous callers.")
+
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def expired(prompt, repo_, state):
+            return RunOutcome(
+                ok=False, auth_dead=True,
+                final_message="Failed to authenticate: OAuth session expired")
+
+        cl = FakeAgent("CLAUDE", [expired])
+        cx = FakeAgent("CODEX", ["done", "done"])
+        plan = [Subtask(1, "cl work", "b", "CLAUDE", files=["a.py"]),
+                Subtask(2, "cx work", "b", "CODEX", files=["b.py"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert plan[0].assignee == "CODEX" and plan[0].status == "done"
+        assert len(cl.calls) == 1          # never retried after being declared dead
+
+
+def test_silent_noop_is_not_success() -> None:
+    """An agent that exits 0, emits no marker and changes nothing in its scope
+    must NOT be recorded as done (this is exactly how a mangled prompt or a
+    refused permission looks from the outside)."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def silent(prompt, repo_, state):
+            return RunOutcome(ok=True, final_message="I don't see a task.")
+
+        cx = FakeAgent("CODEX", [silent, silent])
+        plan = [Subtask(1, "t", "b", "CODEX", files=["a.py"])]
+        job = _job(repo, plan, {"CODEX": cx}, rounds=3)
+        assert job.run() is False
+        assert plan[0].status == "failed"
+
+
+def test_marker_done_still_trusted_for_report_only_work() -> None:
+    """A task can legitimately change nothing (a review). An explicit
+    DUO_STATUS: done is still honoured."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def review(prompt, repo_, state):
+            return RunOutcome(ok=True, marker="done", note="looks fine",
+                              final_message="DUO_STATUS: done")
+
+        job = _job(repo, [Subtask(1, "review", "b", "CODEX", files=["a.py"])],
+                   {"CODEX": FakeAgent("CODEX", [review])})
+        assert job.run()
 
 
 def test_protocol_prompt_contents() -> None:
