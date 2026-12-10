@@ -295,6 +295,70 @@ def test_expired_session_counts_as_dead_not_retryable() -> None:
         assert len(cl.calls) == 1          # never retried after being declared dead
 
 
+def test_dead_planner_dropped_before_any_assignment() -> None:
+    """Regression (seen live): CLAUDE's login had lapsed, yet CODEX planned for
+    both agents, work was assigned to the dead CLI, and a round was spent
+    rediscovering its death. A dead planner must be dropped on the spot and the
+    next planner told who is really available."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        plan_json = ('[{"id":1,"title":"a","brief":"b","assignee":"CLAUDE",'
+                     '"files":["a.py"],"deps":[]},{"id":2,"title":"c",'
+                     '"brief":"d","assignee":"CODEX","files":["b.py"],"deps":[]}]')
+        seen = {}
+
+        def codex_plans(prompt, repo_, state):
+            seen["prompt"] = prompt
+            return RunOutcome(ok=True, final_message=plan_json)
+
+        cl = FakeAgent("CLAUDE", ["dead"])
+        cx = FakeAgent("CODEX", [codex_plans, "done", "done"])
+        job = DuoJob("test mission", repo, agents={"CLAUDE": cl, "CODEX": cx},
+                     quiet=True, rounds=4)
+        assert job.run()
+        assert len(cl.calls) == 1, "dead CLI must not be handed work"
+        assert "ONLY the agent CODEX is available" in seen["prompt"]
+        assert all(t.assignee == "CODEX" for t in job.plan)
+        assert "CLAUDE" in job.dead_agents
+
+
+def test_summary_warns_when_duo_ran_solo() -> None:
+    """A run that lost an agent must not read like a clean duo run (it did:
+    the live summary said COMPLETE with no hint CLAUDE never worked)."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cl = FakeAgent("CLAUDE", ["dead"])
+        cx = FakeAgent("CODEX", ["done", "done"])
+        plan = [Subtask(1, "cl work", "b", "CLAUDE", files=["a.py"]),
+                Subtask(2, "cx work", "b", "CODEX", files=["b.py"])]
+        job = _job(repo, plan, {"CLAUDE": cl, "CODEX": cx})
+        assert job.run()
+        summary = (job.state / "SUMMARY.md").read_text(encoding="utf-8")
+        assert "ran WITHOUT CLAUDE" in summary
+        assert "setup-token" in summary
+
+
+def test_all_agents_dead_errors_and_restores_branch() -> None:
+    """Nobody can work: fail clearly, and do not leave the human parked on an
+    empty duo branch."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        job = DuoJob("test mission", repo, quiet=True,
+                     agents={"CLAUDE": FakeAgent("CLAUDE", ["dead"]),
+                             "CODEX": FakeAgent("CODEX", ["dead"])})
+        try:
+            job.run()
+            assert False, "must refuse when nobody can work"
+        except DuoError as exc:
+            assert "no usable agent" in str(exc)
+        head = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                              cwd=repo, capture_output=True, text=True).stdout
+        assert head.strip() in ("main", "master")
+        branches = subprocess.run(["git", "branch"], cwd=repo,
+                                  capture_output=True, text=True).stdout
+        assert "duo/" not in branches, "empty duo branch must be removed"
+
+
 def test_silent_noop_is_not_success() -> None:
     """An agent that exits 0, emits no marker and changes nothing in its scope
     must NOT be recorded as done (this is exactly how a mangled prompt or a

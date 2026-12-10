@@ -73,6 +73,14 @@ AUTH_ERRORS = ("not logged in", "/login", "invalid api key",
 # tests prints those, and a false positive kills a healthy agent.
 
 
+# How to bring each CLI back. setup-token issues a long-lived token meant for
+# headless use — plain OAuth logins lapse after weeks without use.
+REAUTH_HINT = {
+    "CLAUDE": "claude setup-token  (long-lived; or `claude auth login`)",
+    "CODEX": "codex login",
+}
+
+
 class DuoError(RuntimeError):
     pass
 
@@ -425,6 +433,7 @@ class DuoJob:
         self.base_rev = ""
         self.test_summary = ""
         self.events: list[str] = []
+        self.dead_agents: dict[str, str] = {}   # name -> why it died
 
     # ── logging ─────────────────────────────────────────────────────────
     def log(self, agent: str, kind: str, detail: str) -> None:
@@ -497,22 +506,24 @@ class DuoJob:
     def make_plan(self) -> list[Subtask]:
         if self.plan:
             return self.plan
-        allowed = set(self.agents)
-        single_clause = (
-            f"ONLY the agent {next(iter(allowed))} is available; assign "
-            f"everything to it." if len(allowed) == 1 else "")
-        prompt = PLANNER_PROMPT.format(
-            claude_str=STRENGTHS["CLAUDE"], codex_str=STRENGTHS["CODEX"],
-            single_clause=single_clause, task=self.task)
         for name in ("CLAUDE", "CODEX"):
             agent = self.agents.get(name)
             if not agent:
                 continue
+            # Rebuilt per planner: if CLAUDE turned out dead, CODEX must plan
+            # for the agents that really exist, not hand work to a corpse.
+            allowed = set(self.agents)
+            single_clause = (
+                f"ONLY the agent {next(iter(allowed))} is available; assign "
+                f"everything to it." if len(allowed) == 1 else "")
+            prompt = PLANNER_PROMPT.format(
+                claude_str=STRENGTHS["CLAUDE"], codex_str=STRENGTHS["CODEX"],
+                single_clause=single_clause, task=self.task)
             self.log("DUO", "planning", f"asking {name} to draft the plan")
             out = agent.run(prompt, self.repo, self.state,
                             timeout=min(self.run_timeout, 300))
             if out.auth_dead:
-                self.log(name, "dead", "not logged in — skipping as planner")
+                self._kill_agent(name, "not logged in — dropped before planning")
                 continue
             try:
                 self.plan = parse_plan(out.final_message, allowed)
@@ -520,6 +531,10 @@ class DuoJob:
                 return self.plan
             except DuoError as exc:
                 self.log(name, "plan-fail", str(exc)[:100])
+        allowed = set(self.agents)
+        if not allowed:
+            raise DuoError("no usable agent — every CLI failed to authenticate; "
+                           "run `duo doctor --probe`")
         self.plan = fallback_plan(self.task, allowed)
         self.log("DUO", "plan", f"fallback plan ({len(self.plan)} subtask(s))")
         return self.plan
@@ -679,6 +694,7 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
 
     def _kill_agent(self, name: str, why: str) -> None:
         self.log(name, "dead", why)
+        self.dead_agents[name] = why
         self.agents.pop(name, None)
         survivor = next(iter(self.agents), "")
         for t in self.plan:
@@ -713,9 +729,23 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
         self.log("DUO", "tests", "PASS" if rc == 0 else f"FAIL (exit {rc})")
 
     # ── the loop ────────────────────────────────────────────────────────
+    def _abandon(self) -> None:
+        """Planning failed before any work happened: put the human back on
+        their branch and remove the duo branch — only if it is still empty."""
+        if self.orig_branch and self.orig_branch != "HEAD":
+            _git(self.repo, "checkout", self.orig_branch)
+            _, ahead = _git(self.repo, "rev-list", "--count",
+                            f"{self.base_rev}..{self.branch}")
+            if ahead.strip() == "0":
+                _git(self.repo, "branch", "-D", self.branch)
+
     def run(self) -> bool:
         self.prepare()
-        self.make_plan()
+        try:
+            self.make_plan()
+        except DuoError:
+            self._abandon()
+            raise
         for t in self.plan:
             self.log("DUO", "assign",
                      f"[{t.id}] {t.title} -> {t.assignee} "
@@ -767,6 +797,9 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
             f" DUO job {self.job_id} — {'COMPLETE' if ok else 'PARTIAL/FAILED'}",
             "=" * 66,
             f" mission : {self.task}",
+            *[f" WARNING : ran WITHOUT {n} ({why}) — its work went to the "
+              f"other agent. Re-auth: {REAUTH_HINT.get(n, 'log in again')}"
+              for n, why in self.dead_agents.items()],
             f" branch  : {self.branch}   (base {self.base_rev[:8]})",
             " subtasks:"]
         for t in self.plan:
@@ -826,7 +859,7 @@ def doctor(probe: bool = False) -> int:
         if probe:
             out = cl.run("Reply with exactly: OK", Path.cwd(),
                          Path.cwd(), timeout=120)
-            print(f"         auth   : {'logged in' if out.ok and not out.auth_dead else 'NOT logged in — run `claude` once and use /login'}")
+            print(f"         auth   : {'logged in' if out.ok and not out.auth_dead else 'NOT logged in — run: claude setup-token (long-lived) or claude auth login'}")
         else:
             print("         auth   : unknown — `duo doctor --probe` "
                   "checks it (uses one tiny request)")

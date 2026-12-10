@@ -42,8 +42,11 @@ pip install -e .
 
 Needs both CLIs on the machine (`duo doctor` tells you what's missing):
 
-- Claude Code: `npm install -g @anthropic-ai/claude-code`, then run `claude`
-  once and `/login`
+- Claude Code: `npm install -g @anthropic-ai/claude-code`, then authenticate
+  with `claude setup-token` (a long-lived token meant for headless use). A
+  plain `claude auth login` works too, but it lapses after weeks without use —
+  when that happens DUO drops Claude, hands its work to Codex, and the summary
+  says `WARNING : ran WITHOUT CLAUDE` so a solo run never passes for a duo.
 - Codex: the Codex app or `npm install -g @openai/codex`, logged in
 
 Both burn their own plan/API quota — aim DUO at real work.
