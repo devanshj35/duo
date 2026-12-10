@@ -411,6 +411,11 @@ class DuoJob:
                  max_turns: int = 30, quiet: bool = False):
         self.task = task.strip()
         self.repo = Path(repo).resolve()
+        if not self.repo.is_dir():
+            # Caught here, not in prepare(): --plan-only skips prepare() and
+            # would otherwise die with a raw WinError 267 traceback.
+            raise DuoError(f"--repo {self.repo} is not an existing folder "
+                           f"(cd into your repo and drop --repo to use it)")
         self.rounds = max(1, rounds)
         self.run_timeout = run_timeout
         self.test_cmd = test_cmd.strip()

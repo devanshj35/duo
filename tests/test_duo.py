@@ -403,6 +403,23 @@ def test_doctor_not_ready_when_claude_logged_out() -> None:
         cli.ClaudeAgent, cli.CodexAgent = saved
 
 
+def test_missing_repo_is_a_clean_error() -> None:
+    """Regression (seen live): --repo pointing at a folder that does not exist
+    crashed with a raw WinError 267 traceback instead of a one-line error."""
+    try:
+        DuoJob("m", Path("Z:/definitely/not/here"), quiet=True,
+               agents={"CODEX": FakeAgent("CODEX")})
+        assert False, "must refuse a missing repo"
+    except DuoError as exc:
+        assert "not an existing folder" in str(exc)
+    from duo.cli import main
+    import contextlib, io as _io
+    err = _io.StringIO()
+    with contextlib.redirect_stderr(err):
+        rc = main(["run", "m", "--repo", "Z:/definitely/not/here"])
+    assert rc == 2 and "not an existing folder" in err.getvalue()
+
+
 def test_silent_noop_is_not_success() -> None:
     """An agent that exits 0, emits no marker and changes nothing in its scope
     must NOT be recorded as done (this is exactly how a mangled prompt or a
