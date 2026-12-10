@@ -863,6 +863,9 @@ def doctor(probe: bool = False) -> int:
                          Path.cwd(), timeout=120)
             cl_auth = out.ok and not out.auth_dead
             print(f"         auth   : {'logged in' if cl_auth else 'NOT logged in — run: claude setup-token (long-lived) or claude auth login'}")
+            if not cl_auth:
+                why = (out.final_message or "").strip().splitlines()
+                print(f"         reason : {why[0][:110] if why else 'no output'}")
         else:
             print("         auth   : unknown — `duo doctor --probe` "
                   "checks it (uses one tiny request)")
