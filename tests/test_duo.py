@@ -359,6 +359,50 @@ def test_all_agents_dead_errors_and_restores_branch() -> None:
         assert "duo/" not in branches, "empty duo branch must be removed"
 
 
+def test_doctor_not_ready_when_claude_logged_out() -> None:
+    """Regression (seen live): `doctor --probe` printed "NOT logged in" for
+    Claude and then "verdict: ready", because the verdict only checked that
+    both binaries existed. Logged-out is not ready."""
+    import contextlib
+    import io as _io
+    import duo.cli as cli
+
+    class FakeClaude:
+        binary = "fake-claude"
+        def available(self): return True
+        def version(self): return "x"
+        def run(self, *a, **k):
+            return RunOutcome(ok=False, auth_dead=True,
+                              final_message="Not logged in - Please run /login")
+
+    class FakeCodex:
+        binary = "fake-codex"
+        def __init__(self, status="Logged in using ChatGPT"):
+            self.status = status
+        def available(self): return True
+        def version(self): return "x"
+        def login_status(self): return self.status
+
+    saved = cli.ClaudeAgent, cli.CodexAgent
+    try:
+        cli.ClaudeAgent, cli.CodexAgent = FakeClaude, FakeCodex
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.doctor(probe=True)
+        assert rc == 1 and "NOT ready" in buf.getvalue(), buf.getvalue()
+
+        class LoggedInClaude(FakeClaude):
+            def run(self, *a, **k):
+                return RunOutcome(ok=True, final_message="OK")
+        cli.ClaudeAgent = LoggedInClaude
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.doctor(probe=True)
+        assert rc == 0 and "verdict: ready" in buf.getvalue(), buf.getvalue()
+    finally:
+        cli.ClaudeAgent, cli.CodexAgent = saved
+
+
 def test_silent_noop_is_not_success() -> None:
     """An agent that exits 0, emits no marker and changes nothing in its scope
     must NOT be recorded as done (this is exactly how a mangled prompt or a

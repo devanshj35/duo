@@ -853,13 +853,16 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
 def doctor(probe: bool = False) -> int:
     print("DUO doctor — the two contractors\n")
     cl, cx = ClaudeAgent(), CodexAgent()
+    cl_auth: Optional[bool] = None          # None == not checked (no --probe)
+    cx_auth: Optional[bool] = None
     print(f"  CLAUDE binary : {cl.binary or 'NOT FOUND'}")
     if cl.available():
         print(f"         version: {cl.version()}")
         if probe:
             out = cl.run("Reply with exactly: OK", Path.cwd(),
                          Path.cwd(), timeout=120)
-            print(f"         auth   : {'logged in' if out.ok and not out.auth_dead else 'NOT logged in — run: claude setup-token (long-lived) or claude auth login'}")
+            cl_auth = out.ok and not out.auth_dead
+            print(f"         auth   : {'logged in' if cl_auth else 'NOT logged in — run: claude setup-token (long-lived) or claude auth login'}")
         else:
             print("         auth   : unknown — `duo doctor --probe` "
                   "checks it (uses one tiny request)")
@@ -868,13 +871,27 @@ def doctor(probe: bool = False) -> int:
     print(f"  CODEX  binary : {cx.binary or 'NOT FOUND'}")
     if cx.available():
         print(f"         version: {cx.version()}")
-        print(f"         auth   : {cx.login_status()}")
+        status = cx.login_status()
+        low = status.lower()
+        cx_auth = "logged in" in low and "not logged in" not in low
+        print(f"         auth   : {status}")
     else:
         print("         install: npm install -g @openai/codex  (or the Codex app)")
-    both = cl.available() and cx.available()
-    print(f"\n  verdict: {'ready' if both else 'install the missing CLI(s) above'}"
-          f"{' — remember both burn their own plan/API quota' if both else ''}")
-    return 0 if both else 1
+    # "ready" must mean BOTH agents can actually work. Installed-but-logged-out
+    # is not ready: DUO would silently degrade to a solo run.
+    if not (cl.available() and cx.available()):
+        verdict, ok = "NOT ready — install the missing CLI(s) above", False
+    elif cl_auth is False or cx_auth is False:
+        verdict, ok = ("NOT ready — log in the CLI(s) marked above "
+                       "(otherwise DUO runs with one agent)"), False
+    elif cl_auth is None:
+        verdict, ok = ("both installed; Claude's login unchecked — run "
+                       "`duo doctor --probe`"), True
+    else:
+        verdict, ok = ("ready — both agents installed and logged in "
+                       "(each burns its own plan/API quota)"), True
+    print(f"\n  verdict: {verdict}")
+    return 0 if ok else 1
 
 
 def main(argv: Optional[list[str]] = None) -> int:
