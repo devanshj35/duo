@@ -158,6 +158,40 @@ def test_parallel_when_disjoint_serial_when_overlapping() -> None:
         assert "IN PARALLEL" not in cl.calls[0]["prompt"]
 
 
+def test_idle_agent_gets_rebalanced_work() -> None:
+    """Regression: a planner that stacks two independent subtasks on ONE agent
+    turned the pair into a queue (observed live — both tasks went to CODEX and
+    ran in separate rounds while CLAUDE idled). An idle agent must be handed
+    independent, scope-disjoint work so it runs in the SAME round."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+        cl, cx = FakeAgent("CLAUDE", ["done"]), FakeAgent("CODEX", ["done"])
+        plan = [Subtask(1, "a", "b", "CODEX", files=["x/one.py"]),
+                Subtask(2, "c", "d", "CODEX", files=["y/two.py"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert len(cl.calls) == 1 and len(cx.calls) == 1   # both worked at once
+        assert {t.assignee for t in plan} == {"CLAUDE", "CODEX"}
+
+
+def test_rebalance_respects_deps_and_scopes() -> None:
+    """Rebalancing must never break ordering or put two agents in one scope."""
+    with tempfile.TemporaryDirectory() as d:       # dependent work stays serial
+        repo = _mkrepo(d)
+        cl, cx = FakeAgent("CLAUDE", ["done"]), FakeAgent("CODEX", ["done", "done"])
+        plan = [Subtask(1, "first", "b", "CODEX", files=["x/one.py"]),
+                Subtask(2, "after", "d", "CODEX", files=["y/two.py"], deps=[1])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert len(cl.calls) == 0, "a dependent task must not be parallelized"
+
+    with tempfile.TemporaryDirectory() as d:       # clashing scopes stay serial
+        repo = _mkrepo(d)
+        cl, cx = FakeAgent("CLAUDE", ["done"]), FakeAgent("CODEX", ["done", "done"])
+        plan = [Subtask(1, "first", "b", "CODEX", files=["x/one.py"]),
+                Subtask(2, "same", "d", "CODEX", files=["x"])]
+        assert _job(repo, plan, {"CLAUDE": cl, "CODEX": cx}).run()
+        assert len(cl.calls) == 0, "overlapping scopes must not run together"
+
+
 def test_blocked_waits_for_mail_then_unblocks() -> None:
     with tempfile.TemporaryDirectory() as d:
         repo = _mkrepo(d)
@@ -291,6 +325,85 @@ def test_marker_done_still_trusted_for_report_only_work() -> None:
         job = _job(repo, [Subtask(1, "review", "b", "CODEX", files=["a.py"])],
                    {"CODEX": FakeAgent("CODEX", [review])})
         assert job.run()
+
+
+def test_build_artifacts_never_committed() -> None:
+    """Regression: `git add -A` swept the __pycache__/*.pyc that DUO's own
+    --test-cmd produced into the round commits, so every duo/ diff carried
+    binary junk (and later blocked a checkout)."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def writes_code_and_junk(prompt, repo_, state):
+            (repo_ / "mod.py").write_text("y = 2\n", encoding="utf-8")
+            for sub in ("__pycache__", "tests/__pycache__", ".pytest_cache"):
+                p = repo_ / sub
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "junk.pyc").write_text("binary-ish", encoding="utf-8")
+            return RunOutcome(ok=True, marker="done", note="done",
+                              final_message="DUO_STATUS: done")
+
+        job = _job(repo, [Subtask(1, "t", "b", "CODEX", files=["mod.py"])],
+                   {"CODEX": FakeAgent("CODEX", [writes_code_and_junk])})
+        assert job.run()
+        tracked = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", job.branch],
+            cwd=repo, capture_output=True, text=True).stdout
+        assert "mod.py" in tracked, "the real work must be committed"
+        assert ".pyc" not in tracked, f"junk leaked into the commit:\n{tracked}"
+        assert "__pycache__" not in tracked
+        assert ".pytest_cache" not in tracked
+
+
+def test_branch_restored_despite_test_artifacts() -> None:
+    """Regression: DUO's own --test-cmd creates __pycache__, which made the
+    tree look dirty, so the branch was never restored and the user was left
+    parked on the duo branch with NO message saying so. Untracked artifacts
+    must not block the restore."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def leaves_artifacts(prompt, repo_, state):
+            (repo_ / "real.py").write_text("x = 1\n", encoding="utf-8")
+            cache = repo_ / "__pycache__"
+            cache.mkdir(exist_ok=True)
+            (cache / "junk.pyc").write_text("junk", encoding="utf-8")
+            return RunOutcome(ok=True, marker="done", note="done",
+                              final_message="DUO_STATUS: done")
+
+        job = _job(repo, [Subtask(1, "t", "b", "CODEX", files=["real.py"])],
+                   {"CODEX": FakeAgent("CODEX", [leaves_artifacts])})
+        assert job.run()
+        head = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                              cwd=repo, capture_output=True, text=True).stdout
+        assert head.strip() in ("main", "master"), \
+            f"should be restored, still on {head.strip()}"
+
+
+def test_tracked_changes_block_restore_and_are_reported() -> None:
+    """The guard must still refuse when real uncommitted work would be left
+    behind — and must TELL the user rather than going quiet."""
+    with tempfile.TemporaryDirectory() as d:
+        repo = _mkrepo(d)
+
+        def dirties_tracked(prompt, repo_, state):
+            # commit a file, then modify it again after DUO's round commit
+            (repo_ / "tracked.py").write_text("v = 1\n", encoding="utf-8")
+            return RunOutcome(ok=True, marker="done", note="done",
+                              final_message="DUO_STATUS: done")
+
+        def modify_after(prompt, repo_, state):
+            (repo_ / "README.md").write_text("edited\n", encoding="utf-8")
+            subprocess.run(["git", "update-index", "--refresh"], cwd=repo_,
+                           capture_output=True)
+            return RunOutcome(ok=True, marker="blocked", note="left dirt",
+                              final_message="DUO_STATUS: blocked")
+
+        job = _job(repo, [Subtask(1, "a", "b", "CODEX", files=["tracked.py"])],
+                   {"CODEX": FakeAgent("CODEX", [dirties_tracked])}, rounds=1)
+        job.run()
+        summary = (job.state / "SUMMARY.md").read_text(encoding="utf-8")
+        assert "review with" in summary.lower()
 
 
 def test_protocol_prompt_contents() -> None:

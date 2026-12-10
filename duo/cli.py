@@ -53,6 +53,13 @@ STRENGTHS: dict[str, str] = {
 }
 
 STATE_DIRNAME = ".duo"          # lives inside the target repo (git-excluded)
+
+# DUO runs --test-cmd and the agents run tests too, which litters the worktree.
+# `git add -A` would sweep that junk into the round commits and make every
+# duo/ diff unreviewable, so exclude it locally (via .git/info/exclude, which
+# is never committed and cannot untrack files the repo already tracks).
+ARTIFACT_PATTERNS = ("__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/",
+                     ".ruff_cache/", ".coverage", "node_modules/")
 STATUS_RE = re.compile(r"^DUO_STATUS:\s*(done|blocked|failed)\s*$", re.I | re.M)
 NOTE_RE = re.compile(r"^DUO_NOTE:\s*(.+)$", re.M)
 # An unusable CLI must be spotted on the FIRST round so its work is reassigned
@@ -300,6 +307,7 @@ Agents: CLAUDE (strengths: {claude_str}) and CODEX (strengths: {codex_str}).
 {single_clause}
 Split the MISSION below into 1-5 subtasks. Rules:
 - assign each subtask to the agent whose strengths fit it best
+- KEEP BOTH AGENTS BUSY. Whenever two or more subtasks have no "deps" between them and could run at the same time, spread them across DIFFERENT agents so they execute in parallel. Only stack two parallel-able subtasks on one agent if the other genuinely cannot do that work — two agents idling one at a time defeats the point.
 - subtasks that could run at the same time MUST have non-overlapping "files" scopes (list the files/dirs each will touch, relative paths); overlapping work must be ordered via "deps"
 - keep it as few subtasks as the mission honestly needs; a small mission is ONE subtask
 Reply with ONLY a JSON array, no prose, no code fences:
@@ -465,10 +473,14 @@ class DuoJob:
         exclude = self.repo / ".git" / "info" / "exclude"
         try:
             txt = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            if STATE_DIRNAME + "/" not in txt:
+            have = set(txt.splitlines())
+            missing = [p for p in (STATE_DIRNAME + "/", *ARTIFACT_PATTERNS)
+                       if p not in have]
+            if missing:
                 exclude.parent.mkdir(parents=True, exist_ok=True)
-                exclude.write_text(txt.rstrip("\n") + f"\n{STATE_DIRNAME}/\n",
-                                   encoding="utf-8")
+                exclude.write_text(
+                    txt.rstrip("\n") + "\n# added by DUO\n"
+                    + "\n".join(missing) + "\n", encoding="utf-8")
         except OSError:
             pass
         (self.state / "blackboard.md").write_text(
@@ -527,6 +539,27 @@ class DuoJob:
             if any(scopes_overlap(t.files, o.files) for o in picked.values()):
                 continue
             picked[t.assignee] = t
+
+        # Safety net: if an agent would sit idle while its partner holds another
+        # independent, scope-disjoint subtask, hand that work over. A planner
+        # that stacks every parallel-able subtask on one agent turns a pair into
+        # a queue — the whole point of DUO is both working at once.
+        for agent in [a for a in self.agents if a not in picked]:
+            if not picked:
+                break                      # nothing running: nothing to balance
+            for t in self.plan:
+                if t.status != "pending" or any(t is p for p in picked.values()):
+                    continue
+                if any(d not in done for d in t.deps):
+                    continue
+                if any(scopes_overlap(t.files, o.files) for o in picked.values()):
+                    continue
+                self.log("DUO", "rebalance",
+                         f"[{t.id}] {t.assignee} -> {agent} (partner idle; "
+                         f"runs in parallel instead of next round)")
+                t.assignee = agent
+                picked[agent] = t
+                break
         return picked
 
     def _requeue_blocked(self) -> None:
@@ -747,13 +780,33 @@ DUO_NOTE: <one line — what you did, or (if blocked) what you need from {partne
             lines += [f"   {sha_line}" for sha_line in log.strip().splitlines()]
         if stat.strip():
             lines.append(" diffstat: " + stat.strip().splitlines()[-1].strip())
-        rc, out = _git(self.repo, "status", "--porcelain")
-        if not out.strip() and self.orig_branch and \
-                self.orig_branch != "HEAD":
-            _git(self.repo, "checkout", self.orig_branch)
+        # Restore the branch the human started on. Untracked files (the
+        # __pycache__/.pytest_cache our own --test-cmd just created) do NOT
+        # block a checkout, so only real uncommitted TRACKED edits stop us —
+        # and when something does, say so instead of silently parking them on
+        # the duo branch.
+        _, out = _git(self.repo, "status", "--porcelain")
+        tracked_dirt = [ln for ln in out.splitlines()
+                        if ln.strip() and not ln.startswith("??")]
+        restored = False
+        if not tracked_dirt and self.orig_branch and self.orig_branch != "HEAD":
+            rc, msg = _git(self.repo, "checkout", self.orig_branch)
+            restored = rc == 0
+            if not restored:
+                lines.append(f" NOTE: still on '{self.branch}' — could not "
+                             f"switch back: {msg.strip().splitlines()[-1][:70]}")
+        elif tracked_dirt:
+            lines.append(f" NOTE: still on '{self.branch}' — "
+                         f"{len(tracked_dirt)} uncommitted change(s) in the "
+                         f"tree. Commit or stash, then: "
+                         f"git checkout {self.orig_branch}")
+        if restored:
             lines.append(f" you are back on '{self.orig_branch}'. Review with:")
             lines.append(f"   git diff {self.orig_branch}...{self.branch}")
             lines.append(f"   git merge {self.branch}        (when happy)")
+        else:
+            lines.append(f" review with: git diff {self.orig_branch}..."
+                         f"{self.branch}")
         summary = "\n".join(lines)
         (self.state / "SUMMARY.md").write_text(summary, encoding="utf-8")
         print(summary)
