@@ -2,7 +2,7 @@
 # Uses a little quota on BOTH plans. Run it from a window where
 # `duo doctor --probe` says ready (a window opened after any `setx`).
 #
-#   & "D:\my pross\duo\scripts\smoke.ps1"
+#   & .\scripts\smoke.ps1      (from the repo root)
 
 $repo = Join-Path $env:TEMP ("duo-smoke-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 New-Item -ItemType Directory -Path (Join-Path $repo "tests") -Force | Out-Null

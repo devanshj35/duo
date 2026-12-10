@@ -79,7 +79,7 @@ Live smoke test (real agents, uses a little quota on both plans), from a
 window where `duo doctor --probe` says ready:
 
 ```
-& "D:\my pross\duo\scripts\smoke.ps1"
+& .\scripts\smoke.ps1      # from the repo root
 ```
 
 A healthy pair shows `round 1/3: CLAUDE[..], CODEX[..]`: both agents working
